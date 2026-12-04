@@ -97,15 +97,24 @@ class FlixBoxHttpClient {
     if (existing != null) return existing;
 
     final future = () async {
-      final res = await _client
-          .get(uri, headers: const {'Accept': 'application/json'})
-          .timeout(ApiConfig.requestTimeout);
-      if (res.statusCode < 200 || res.statusCode >= 300) {
-        throw Exception('API HTTP ${res.statusCode}');
+      var lastStatus = 0;
+      for (var attempt = 0; attempt < 3; attempt++) {
+        final res = await _client
+            .get(uri, headers: const {'Accept': 'application/json'})
+            .timeout(ApiConfig.requestTimeout);
+        lastStatus = res.statusCode;
+        if (res.statusCode == 429 && attempt < 2) {
+          await Future<void>.delayed(Duration(milliseconds: 500 * (attempt + 1)));
+          continue;
+        }
+        if (res.statusCode < 200 || res.statusCode >= 300) {
+          throw Exception('API HTTP ${res.statusCode}');
+        }
+        final decoded = jsonDecode(res.body);
+        _cache[key] = _CacheEntry(DateTime.now(), decoded);
+        return decoded;
       }
-      final decoded = jsonDecode(res.body);
-      _cache[key] = _CacheEntry(DateTime.now(), decoded);
-      return decoded;
+      throw Exception('API HTTP $lastStatus');
     }()
         .whenComplete(() => _inflight.remove(key));
 

@@ -305,27 +305,39 @@ class CatalogRepositoryImpl implements ICatalogRepository {
           .catchError((_) {}),
     ];
 
-    final ottJobs = ApiConfig.allOttBrands.expand((brand) => [
-          loadBrowseData('movie', brand, worldRegion: worldRegion)
-              .then(emit)
-              .catchError((_) {}),
-          loadBrowseData('series', brand, worldRegion: worldRegion)
-              .then(emit)
-              .catchError((_) {}),
-        ]);
+    final lazyTasks = <Future<void> Function()>[
+      for (final brand in ApiConfig.allOttBrands) ...[
+        () => loadBrowseData('movie', brand, worldRegion: worldRegion)
+            .then(emit)
+            .catchError((_) {}),
+        () => loadBrowseData('series', brand, worldRegion: worldRegion)
+            .then(emit)
+            .catchError((_) {}),
+      ],
+      for (final lang in const ['hi', 'te', 'ta', 'ml']) ...[
+        () => loadLanguageData('movie', 'none', lang).then(emit).catchError((_) {}),
+        () => loadLanguageData('series', 'none', lang).then(emit).catchError((_) {}),
+        () => loadLanguageData('movie', 'all', lang).then(emit).catchError((_) {}),
+        () => loadLanguageData('series', 'all', lang).then(emit).catchError((_) {}),
+      ],
+    ];
 
-    final regionalJobs = ['hi', 'te', 'ta', 'ml'].expand((lang) => [
-          loadLanguageData('movie', 'none', lang).then(emit).catchError((_) {}),
-          loadLanguageData('series', 'none', lang).then(emit).catchError((_) {}),
-          loadLanguageData('movie', 'all', lang).then(emit).catchError((_) {}),
-          loadLanguageData('series', 'all', lang).then(emit).catchError((_) {}),
-        ]);
+    Future<void> runBatched() async {
+      const batchSize = 3;
+      for (var i = 0; i < lazyTasks.length; i += batchSize) {
+        final end = (i + batchSize < lazyTasks.length) ? i + batchSize : lazyTasks.length;
+        await Future.wait(lazyTasks.sublist(i, end).map((fn) => fn()));
+        if (end < lazyTasks.length) {
+          await Future<void>.delayed(const Duration(milliseconds: 180));
+        }
+      }
+    }
 
     await Future.wait(primaryJobs);
     if (found == 0) {
-      await Future.wait([...ottJobs, ...regionalJobs]);
+      await runBatched();
     } else {
-      unawaited(Future.wait([...ottJobs, ...regionalJobs]));
+      unawaited(runBatched());
     }
     return found;
   }

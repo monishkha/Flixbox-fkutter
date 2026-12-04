@@ -129,34 +129,106 @@ function decodeForwardedHeaders(rawB64: string): Record<string, string> {
   }
 }
 
+const MAX_CONCURRENT_UPSTREAM_CATALOG = 4;
+let activeUpstreamCatalogCount = 0;
+const upstreamCatalogQueue: Array<() => void> = [];
+
+function acquireCatalogSlot(): Promise<void> {
+  if (activeUpstreamCatalogCount < MAX_CONCURRENT_UPSTREAM_CATALOG) {
+    activeUpstreamCatalogCount++;
+    return Promise.resolve();
+  }
+  return new Promise((resolve) => {
+    upstreamCatalogQueue.push(() => {
+      activeUpstreamCatalogCount++;
+      resolve();
+    });
+  });
+}
+
+function releaseCatalogSlot(): void {
+  activeUpstreamCatalogCount = Math.max(0, activeUpstreamCatalogCount - 1);
+  const next = upstreamCatalogQueue.shift();
+  if (next) next();
+}
+
+function sleepMs(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 async function fetchUpstreamCatalog(originalUrl: string): Promise<CatalogCacheEntry> {
   const existing = INFLIGHT_CATALOG.get(originalUrl);
   if (existing) return existing;
 
   const p = (async (): Promise<CatalogCacheEntry> => {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 16000);
+    await acquireCatalogSlot();
     try {
       const target = `${UPSTREAM_API}${originalUrl}`;
-      const res = await fetch(target, {
-        headers: { Accept: 'application/json' },
-        signal: controller.signal,
-      });
-      const rawBuf = Buffer.from(await res.arrayBuffer());
-      const contentType = res.headers.get('content-type') || 'application/json; charset=utf-8';
-      const buf = sanitizeJsonBuffer(rawBuf, contentType);
-      const entry: CatalogCacheEntry = {
-        status: res.status,
-        contentType,
-        body: buf,
-        ts: Date.now(),
-      };
-      if (res.ok && buf.length > 2) {
-        CATALOG_CACHE.set(originalUrl, entry);
+      let lastEntry: CatalogCacheEntry | null = null;
+
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 16000);
+        try {
+          const res = await fetch(target, {
+            headers: { Accept: 'application/json' },
+            signal: controller.signal,
+          });
+          const rawBuf = Buffer.from(await res.arrayBuffer());
+          const contentType =
+            res.headers.get('content-type') || 'application/json; charset=utf-8';
+
+          if (res.status === 429 && attempt < 2) {
+            const retryAfterSec = Number(res.headers.get('retry-after'));
+            const delayMs =
+              Number.isFinite(retryAfterSec) && retryAfterSec > 0
+                ? Math.min(retryAfterSec * 1000, 2500)
+                : 450 * (attempt + 1) + Math.floor(Math.random() * 200);
+            await sleepMs(delayMs);
+            continue;
+          }
+
+          const buf = sanitizeJsonBuffer(rawBuf, contentType);
+          const entry: CatalogCacheEntry = {
+            status: res.status,
+            contentType,
+            body: buf,
+            ts: Date.now(),
+          };
+          if (res.ok && buf.length > 2) {
+            CATALOG_CACHE.set(originalUrl, entry);
+            return entry;
+          }
+          lastEntry = entry;
+          if (res.status !== 429) break;
+        } finally {
+          clearTimeout(timer);
+        }
       }
-      return entry;
+
+      // If rate-limited after retries, prefer stale cached data over failing the UI
+      const stale = CATALOG_CACHE.get(originalUrl);
+      if (stale) return stale;
+
+      if (lastEntry && lastEntry.status === 429) {
+        return {
+          status: 200,
+          contentType: 'application/json; charset=utf-8',
+          body: Buffer.from('{"data":[],"rateLimited":true}', 'utf8'),
+          ts: Date.now(),
+        };
+      }
+
+      return (
+        lastEntry ?? {
+          status: 502,
+          contentType: 'application/json; charset=utf-8',
+          body: Buffer.from('{"error":"Upstream catalog unavailable"}', 'utf8'),
+          ts: Date.now(),
+        }
+      );
     } finally {
-      clearTimeout(timer);
+      releaseCatalogSlot();
       INFLIGHT_CATALOG.delete(originalUrl);
     }
   })();

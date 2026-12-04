@@ -123,15 +123,33 @@ async function fetchFreshJson<T>(url: string, cacheKey: string): Promise<T> {
   if (existing) return existing as Promise<T>;
 
   const p = (async () => {
-    const res = await fetch(url, {
-      headers: { Accept: 'application/json' },
-    });
-    if (!res.ok) {
-      throw new Error(`API HTTP ${res.status}: ${url}`);
+    let lastStatus = 0;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const res = await fetch(url, {
+        headers: { Accept: 'application/json' },
+      });
+      lastStatus = res.status;
+      if (res.status === 429 && attempt < 2) {
+        await new Promise((r) => setTimeout(r, 500 * (attempt + 1)));
+        continue;
+      }
+      if (!res.ok) {
+        throw new Error(`API HTTP ${res.status}: ${url}`);
+      }
+      const json = (await res.json()) as T;
+      if (
+        !(
+          json &&
+          typeof json === 'object' &&
+          'rateLimited' in (json as Record<string, unknown>) &&
+          (json as Record<string, unknown>).rateLimited === true
+        )
+      ) {
+        writeCache(cacheKey, json);
+      }
+      return json;
     }
-    const json = (await res.json()) as T;
-    writeCache(cacheKey, json);
-    return json;
+    throw new Error(`API HTTP ${lastStatus}: ${url}`);
   })().finally(() => {
     INFLIGHT_MAP.delete(cacheKey);
   });
@@ -450,35 +468,45 @@ export async function loadAllOttAndNonOttCatalogs(
     }
   };
 
-  // 1. Primary unified ('all') + dedicated Non-OTT ('none') feeds paint immediately
+  // 1. Primary unified ('all') + dedicated Non-OTT ('none') feeds paint immediately (4 requests)
   const primaryJobs = [
-    loadBrowseData('movie', 'all', 'All', 0, worldRegion).then(emit),
-    loadBrowseData('series', 'all', 'All', 0, worldRegion).then(emit),
-    loadBrowseData('movie', 'none', 'All', 0, worldRegion).then(emit),
-    loadBrowseData('series', 'none', 'All', 0, worldRegion).then(emit),
+    loadBrowseData('movie', 'all', 'All', 0, worldRegion).then(emit).catch(() => {}),
+    loadBrowseData('series', 'all', 'All', 0, worldRegion).then(emit).catch(() => {}),
+    loadBrowseData('movie', 'none', 'All', 0, worldRegion).then(emit).catch(() => {}),
+    loadBrowseData('series', 'none', 'All', 0, worldRegion).then(emit).catch(() => {}),
   ];
 
-  // 2. All 8 OTT platform universes (movies + series) fetched concurrently so first tab includes every OTT catalog
-  const ottJobs = ALL_OTT_BRANDS.flatMap((brand) => [
-    loadBrowseData('movie', brand, 'All', 0, worldRegion).then(emit),
-    loadBrowseData('series', brand, 'All', 0, worldRegion).then(emit),
-  ]);
+  // 2. Lazy queue for OTT & regional feeds so we never trigger HTTP 429 burst limits
+  const lazyTasks: Array<() => Promise<void>> = [
+    ...ALL_OTT_BRANDS.flatMap((brand) => [
+      () => loadBrowseData('movie', brand, 'All', 0, worldRegion).then(emit).catch(() => {}),
+      () => loadBrowseData('series', brand, 'All', 0, worldRegion).then(emit).catch(() => {}),
+    ]),
+    ...['hi', 'te', 'ta', 'ml'].flatMap((lang) => [
+      () => loadLanguageData('movie', 'none', lang).then(emit).catch(() => {}),
+      () => loadLanguageData('series', 'none', lang).then(emit).catch(() => {}),
+      () => loadLanguageData('movie', 'all', lang).then(emit).catch(() => {}),
+      () => loadLanguageData('series', 'all', lang).then(emit).catch(() => {}),
+    ]),
+  ];
 
-  // 3. Regional Indian languages across both Non-OTT ('none') and OTT ('all')
-  const regionalJobs = ['hi', 'te', 'ta', 'ml'].flatMap((lang) => [
-    loadLanguageData('movie', 'none', lang).then(emit),
-    loadLanguageData('series', 'none', lang).then(emit),
-    loadLanguageData('movie', 'all', lang).then(emit),
-    loadLanguageData('series', 'all', lang).then(emit),
-  ]);
+  const runBatched = async (concurrency = 3, pauseMs = 160) => {
+    for (let i = 0; i < lazyTasks.length; i += concurrency) {
+      const slice = lazyTasks.slice(i, i + concurrency);
+      await Promise.allSettled(slice.map((fn) => fn()));
+      if (i + concurrency < lazyTasks.length) {
+        await new Promise((r) => setTimeout(r, pauseMs));
+      }
+    }
+  };
 
   await Promise.allSettled(primaryJobs);
 
   // If primary didn't return anything yet, wait for OTT/regional before declaring error
   if (foundCount === 0) {
-    await Promise.allSettled([...ottJobs, ...regionalJobs]);
+    await runBatched(3, 140);
   } else {
-    void Promise.allSettled([...ottJobs, ...regionalJobs]);
+    void runBatched(3, 180);
   }
 
   return foundCount;
