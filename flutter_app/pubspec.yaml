@@ -1,0 +1,59 @@
+name: flixbox
+description: FlixBox — Multi-OTT Cinema & Live TV streaming app for Mobile, Tablet, Web & Android TV.
+publish_to: 'none'
+version: 1.0.0+1
+
+environment:
+  sdk: '>=3.4.0 <4.0.0'
+
+dependencies:
+  flutter:
+    sdk: flutter
+  provider: ^6.1.2
+  http: ^1.2.2
+  shared_preferences: ^2.3.2
+  cached_network_image: ^3.4.1
+  flutter_svg: ^2.0.10+1
+  google_fonts: ^6.2.1
+  lottie: ^3.1.2
+  audioplayers: ^6.1.0
+  media_kit: ^1.1.11
+  media_kit_video: ^1.2.5
+  media_kit_libs_video: ^1.0.5
+  wakelock_plus: ^1.2.8
+  share_plus: ^10.0.2
+  file_picker: ^8.1.2
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^4.0.0
+  flutter_launcher_icons: ^0.14.1
+
+flutter_launcher_icons:
+  android: true
+  ios: true
+  remove_alpha_ios: true
+  image_path: "assets/icon/flixbox_icon.png"
+  adaptive_icon_background: "#07060F"
+  adaptive_icon_foreground: "assets/icon/flixbox_icon_fg.png"
+  web:
+    generate: true
+    image_path: "assets/icon/flixbox_icon.png"
+    background_color: "#07060F"
+    theme_color: "#8B5CF6"
+  windows:
+    generate: true
+    image_path: "assets/icon/flixbox_icon.png"
+    icon_size: 256
+  macos:
+    generate: true
+    image_path: "assets/icon/flixbox_icon.png"
+
+flutter:
+  uses-material-design: true
+  assets:
+    - assets/icon/
+    - assets/ott/logos/
+    - assets/ott/lottie/
+    - assets/audio/
