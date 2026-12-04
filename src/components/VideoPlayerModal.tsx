@@ -21,8 +21,6 @@ import {
 } from 'lucide-react';
 import { getOttShimmerVars, OTT_PLATFORMS } from '../constants/platforms';
 import {
-  buildStreamProxyUrl,
-  fetchStreamInfo,
   isPlaybackFullyResolved,
   loadBackgroundPlaybackSources,
   loadSeriesDetail,
@@ -31,6 +29,11 @@ import {
   prefetchPlaybackCandidates,
   resolvePlaybackCandidates,
 } from '../services/api';
+import {
+  FlixBoxPlayer,
+  isAndroidNative,
+  NativePlayerCandidate,
+} from '../services/nativePlayer';
 import { loadContinueWatching, saveContinueWatching } from '../services/storage';
 import {
   CatalogItem,
@@ -906,49 +909,9 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
         };
         const onNativeErr = () => {
           if (tornDown || playbackEpochRef.current !== epochAtAttach) return;
-          const errCode = video.error?.code;
-          const prevCt = Number.isFinite(video.currentTime) ? video.currentTime : 0;
-          const prevDur = Number.isFinite(video.duration) && video.duration > 30 ? video.duration : 0;
           detachNative();
           clearWatchdog();
-          // Automatic browser compatibility fallback: if browser can't decode MKV/EAC3/HEVC, immediately remux/transcode the SAME working URL via server FFmpeg!
-          if (!isCompatMode && (errCode === 3 || errCode === 4 || candidate.isMkv)) {
-            if (compatDurationSecRef.current <= 0) {
-              const knownDur = prevDur > 0 ? prevDur : fallbackRuntimeSecRef.current;
-              if (knownDur > 0) compatDurationSecRef.current = knownDur;
-            }
-            if (compatDurationSecRef.current > 0) {
-              setDuration(compatDurationSecRef.current);
-            }
-            const resumeStart =
-              !isLive && prevCt > 3
-                ? Math.floor(prevCt)
-                : !isLive && initialPositionMs > 3000
-                  ? Math.floor(initialPositionMs / 1000)
-                  : 0;
-            compatOffsetSecRef.current = resumeStart;
-            setCurrentTime(resumeStart);
-            const compatUrl = buildStreamProxyUrl(candidate.directUrl, candidate.headers, {
-              compat: true,
-              startSec: resumeStart,
-              audioIdx: compatAudioIdxRef.current,
-              vtranscode: false,
-            });
-            mountNativeSrc(compatUrl, true, false);
-            return;
-          }
-          if (isCompatMode && !compatTriedVTranscodeRef.current) {
-            compatTriedVTranscodeRef.current = true;
-            const compatUrl = buildStreamProxyUrl(candidate.directUrl, candidate.headers, {
-              compat: true,
-              startSec: compatOffsetSecRef.current,
-              audioIdx: compatAudioIdxRef.current,
-              vtranscode: true,
-            });
-            mountNativeSrc(compatUrl, true, true);
-            return;
-          }
-          tryNextCandidate('Browser could not decode this stream.');
+          tryNextCandidate('Stream could not be played directly.');
         };
         const detachNative = () => {
           tornDown = true;
@@ -962,142 +925,8 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
         video.addEventListener('error', onNativeErr, { once: true });
       };
 
-      // Fast-path when explicitly invoked in compat mode (e.g., seek, audio track switch, or zero-audio recovery)
-      if (compatOverride?.forceCompat) {
-        const startSec = Math.max(0, Math.floor(compatOverride.startSec ?? 0));
-        const audioIdx = compatOverride.audioIdx ?? compatAudioIdxRef.current;
-        const vtranscode = compatOverride.vtranscode ?? compatVTranscodeRef.current;
-        compatOffsetSecRef.current = startSec;
-        compatAudioIdxRef.current = audioIdx;
-        const lockedDur =
-          compatDurationSecRef.current > 0
-            ? compatDurationSecRef.current
-            : fallbackRuntimeSecRef.current;
-        if (lockedDur > 0) {
-          compatDurationSecRef.current = lockedDur;
-          setDuration(lockedDur);
-        }
-        setCurrentTime(startSec);
-        const compatUrl = buildStreamProxyUrl(candidate.directUrl, candidate.headers, {
-          compat: true,
-          startSec,
-          audioIdx,
-          vtranscode,
-        });
-        mountNativeSrc(compatUrl, true, vtranscode);
-        return;
-      }
-
-      if (candidate.isAudioFixed) {
-        const lockedDur =
-          compatDurationSecRef.current > 0
-            ? compatDurationSecRef.current
-            : fallbackRuntimeSecRef.current;
-        if (lockedDur > 0) setDuration(lockedDur);
-        mountNativeSrc(rawUrl, true, false);
-        return;
-      }
-
-      // INSTANT START: Mount direct proxied stream immediately with ZERO pre-probe wait!
-      // Browser parses MP4/MKV header in <1s and supports instant zero-copy HTTP Range seeking.
-      mountNativeSrc(rawUrl, false, false);
-
-      // Non-blocking background inspection ONLY for exact duration (if compat fallback is ever needed), multi-audio track labels, and silent-audio/HEVC auto-recovery
-      if (!isLive && /^https?:\/\//i.test(candidate.directUrl)) {
-        const infoAbort = new AbortController();
-        bgStreamInfoAbortRef.current = infoAbort;
-        void (async () => {
-          const info = await fetchStreamInfo(
-            candidate.directUrl,
-            candidate.headers,
-            infoAbort.signal,
-          );
-          if (
-            !info ||
-            infoAbort.signal.aborted ||
-            unmountedRef.current ||
-            playbackEpochRef.current !== epochAtAttach ||
-            attachSeqRef.current !== seqAtAttach
-          ) {
-            return;
-          }
-
-          if (info.durationSec > 30) {
-            compatDurationSecRef.current = info.durationSec;
-            if (compatActiveRef.current || !(video.duration > 30)) {
-              setDuration(info.durationSec);
-            }
-          }
-
-          if (info.audioTracks.length > 0) {
-            const mappedTracks: TrackOption[] = info.audioTracks.map((t, tIdx) => ({
-              index: t.index,
-              label: cleanTrackLabel(t.title, t.lang, 'Audio', tIdx),
-              lang: t.lang || undefined,
-            }));
-            setAudioTracks(mappedTracks);
-            const preferredLang = preferredAudioLangRef.current || 'Hindi';
-            const prefTrack = mappedTracks.find((tr) =>
-              tr.label.toLowerCase().includes(preferredLang.toLowerCase()),
-            );
-            const chosenAudio = prefTrack ? prefTrack.index : 0;
-            compatAudioIdxRef.current = chosenAudio;
-            setSelectedAudio(chosenAudio);
-            if (prefTrack) {
-              setSelectedAudioLang(prefTrack.label);
-            }
-          }
-
-          // Only switch to server compat remux if native playback genuinely cannot decode video (HEVC) or decoded 0 audio bytes (EAC3/AC3/DTS)
-          if (!compatActiveRef.current) {
-            const decodedAudio = (
-              video as HTMLVideoElement & { webkitAudioDecodedByteCount?: number }
-            ).webkitAudioDecodedByteCount;
-            const curPos = Number.isFinite(video.currentTime) ? video.currentTime : 0;
-
-            if (info.needsVideoTranscode && video.videoWidth === 0) {
-              compatTriedVTranscodeRef.current = true;
-              const startSec =
-                curPos > 1
-                  ? Math.floor(curPos)
-                  : initialPositionMs > 3000
-                    ? Math.floor(initialPositionMs / 1000)
-                    : 0;
-              attachStreamRef.current(idx, {
-                forceCompat: true,
-                startSec,
-                audioIdx: compatAudioIdxRef.current,
-                vtranscode: true,
-                skipProbe: true,
-              });
-              return;
-            }
-
-            if (
-              info.needsRemux &&
-              !info.needsVideoTranscode &&
-              typeof decodedAudio === 'number' &&
-              decodedAudio === 0 &&
-              (curPos > 0.2 || video.readyState >= 2)
-            ) {
-              audioProbeFailTriggeredRef.current = true;
-              const startSec =
-                curPos > 1
-                  ? Math.floor(curPos)
-                  : initialPositionMs > 3000
-                    ? Math.floor(initialPositionMs / 1000)
-                    : 0;
-              attachStreamRef.current(idx, {
-                forceCompat: true,
-                startSec,
-                audioIdx: compatAudioIdxRef.current,
-                vtranscode: false,
-                skipProbe: true,
-              });
-            }
-          }
-        })();
-      }
+      // INSTANT DIRECT START: Play backend's HTTP/HTTPS URL immediately with ZERO proxy and ZERO probe delay!
+      mountNativeSrc(candidate.directUrl || rawUrl, false, false);
     },
     [cleanupHls, initialPositionMs, isLive, startGlobalTimeout, tryNextCandidate],
   );
@@ -1171,28 +1000,11 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
         return;
       }
 
-      // Apply live server-side AAC stereo audio remux on the active stream in-place while preserving full movie duration
+      // No alternate stream available; continue direct playback without proxying
       audioProbeFailTriggeredRef.current = true;
       pendingAudioFixRef.current = false;
-      if (compatDurationSecRef.current <= 0) {
-        const knownDur =
-          Number.isFinite(v.duration) && v.duration > 30
-            ? v.duration
-            : fallbackRuntimeSecRef.current;
-        if (knownDur > 0) compatDurationSecRef.current = knownDur;
-      }
-      const startSec = !isLive && ct > 2 ? Math.floor(ct) : 0;
-      resumeTimeSecRef.current = null;
-      showToast('Enabling sound compatibility…');
-      attachCandidateAt(activeCandidateIdxRef.current, {
-        forceCompat: true,
-        startSec,
-        audioIdx: compatAudioIdxRef.current,
-        vtranscode: false,
-        skipProbe: true,
-      });
     },
-    [attachCandidateAt, isLive, showToast],
+    [isLive, showToast],
   );
 
   const handleSourcesUpdate = useCallback(
@@ -1269,6 +1081,141 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
 
   triggerBgLoadRef.current = triggerBackgroundSourcesLoad;
 
+  const toNativeCandidates = useCallback(
+    (list: PlaybackCandidate[]): NativePlayerCandidate[] => {
+      const seen = new Set<string>();
+      const out: NativePlayerCandidate[] = [];
+      for (const c of list) {
+        const direct = (c.directUrl || c.url || '').trim();
+        if (!direct.startsWith('http') || seen.has(direct)) continue;
+        seen.add(direct);
+        const cleanHeaders: Record<string, string> = {};
+        if (c.headers && typeof c.headers === 'object') {
+          for (const [k, val] of Object.entries(c.headers)) {
+            if (typeof val === 'string' && val.trim()) {
+              cleanHeaders[k] = val.trim();
+            }
+          }
+        }
+        out.push({
+          url: direct,
+          label: c.label,
+          quality: c.quality,
+          languages: c.languages,
+          headers: Object.keys(cleanHeaders).length > 0 ? cleanHeaders : undefined,
+          isHls: c.isHls,
+          subtitles: c.subtitles,
+        });
+      }
+      return out;
+    },
+    [],
+  );
+
+  const launchNativeAndroidPlayer = useCallback(
+    async (list: PlaybackCandidate[]) => {
+      const nativeList = toNativeCandidates(list);
+      if (nativeList.length === 0) {
+        setError('No playable stream available.');
+        return;
+      }
+
+      // Silently enrich alternate qualities/languages 2s after native ExoPlayer opens
+      if (
+        !directUrl &&
+        !isLive &&
+        !isPlaybackFullyResolved(item, activeSeason, activeEpisode)
+      ) {
+        window.setTimeout(() => {
+          if (unmountedRef.current) return;
+          void loadBackgroundPlaybackSources(
+            item,
+            activeSeason,
+            activeEpisode,
+            (fullList) => {
+              const updated = toNativeCandidates(fullList);
+              if (updated.length > 0) {
+                void FlixBoxPlayer.updateCandidates({ candidates: updated }).catch(() => {});
+              }
+            },
+          );
+        }, 2000);
+      }
+
+      try {
+        const result = await FlixBoxPlayer.play({
+          title,
+          subtitle: currentEpisodeMeta?.title ?? '',
+          season: activeSeason,
+          episode: activeEpisode,
+          isLive,
+          hasNextEpisode: Boolean(!isLive && nextEpisode && onPlayNextEpisode),
+          nextEpisodeLabel: nextEpisode
+            ? `Next EP · S${nextEpisode.season}E${nextEpisode.episode}`
+            : 'Next EP',
+          initialPositionMs: isLive ? 0 : initialPositionMs,
+          activeIndex: 0,
+          candidates: nativeList,
+        });
+
+        if (unmountedRef.current) return;
+
+        // Persist Continue Watching progress returned by native ExoPlayer
+        if (!isLive && result && result.positionMs > 3000) {
+          const tmdbId = getTmdbId(item);
+          const currentIsSeries = isSeriesItem(item);
+          const existing = loadContinueWatching().filter(
+            (c) =>
+              !(
+                c.platformId === platformId &&
+                c.id === tmdbId &&
+                isSeriesItem(parseCatalogItem(c.item)) === currentIsSeries
+              ),
+          );
+          existing.unshift({
+            id: tmdbId,
+            platformId,
+            positionMs: result.positionMs,
+            durationMs: Number.isFinite(result.durationMs) ? result.durationMs : 0,
+            season: activeSeason,
+            episode: activeEpisode,
+            updatedAt: Date.now(),
+            item,
+          });
+          saveContinueWatching(existing.slice(0, 20));
+          onProgressSaved?.();
+        }
+
+        if (result?.playNext && nextEpisode && onPlayNextEpisode) {
+          onPlayNextEpisode(nextEpisode);
+        } else {
+          onClose();
+        }
+      } catch (err) {
+        if (unmountedRef.current) return;
+        setError(
+          err instanceof Error ? err.message : 'Native Android player failed to open.',
+        );
+      }
+    },
+    [
+      activeEpisode,
+      activeSeason,
+      currentEpisodeMeta,
+      directUrl,
+      initialPositionMs,
+      isLive,
+      item,
+      nextEpisode,
+      onClose,
+      onPlayNextEpisode,
+      onProgressSaved,
+      platformId,
+      title,
+      toNativeCandidates,
+    ],
+  );
+
   const initPlayback = useCallback(async () => {
     const epoch = ++playbackEpochRef.current;
     resolveAbortRef.current?.abort();
@@ -1311,58 +1258,27 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
 
     if (directUrl) {
       setResolving(false);
-      const isHttpInsecure =
-        typeof window !== 'undefined' &&
-        window.location.protocol === 'https:' &&
-        directUrl.startsWith('http://');
       const isHls =
-        isLive ||
         directUrl.toLowerCase().includes('.m3u8') ||
         directUrl.toLowerCase().includes('mpegurl');
-      const proxyUrl = buildStreamProxyUrl(directUrl);
-      const directCandidates: PlaybackCandidate[] = isHttpInsecure
-        ? [
-            {
-              url: proxyUrl,
-              directUrl,
-              label: isLive ? 'Live HD' : 'Auto HD',
-              quality: isLive ? 'Live HD' : 'Auto HD',
-              languages: [],
-              isHls,
-              isRelayFallback: false,
-            },
-            {
-              url: directUrl,
-              directUrl,
-              label: isLive ? 'Live HD' : 'Auto HD',
-              quality: isLive ? 'Live HD' : 'Auto HD',
-              languages: [],
-              isHls,
-              isRelayFallback: true,
-            },
-          ]
-        : [
-            {
-              url: directUrl,
-              directUrl,
-              label: isLive ? 'Live HD' : 'Auto HD',
-              quality: isLive ? 'Live HD' : 'Auto HD',
-              languages: [],
-              isHls,
-              isRelayFallback: false,
-            },
-            {
-              url: proxyUrl,
-              directUrl,
-              label: isLive ? 'Live HD' : 'Auto HD',
-              quality: isLive ? 'Live HD' : 'Auto HD',
-              languages: [],
-              isHls,
-              isRelayFallback: true,
-            },
-          ];
+      const directCandidates: PlaybackCandidate[] = [
+        {
+          url: directUrl,
+          directUrl,
+          label: isLive ? 'Live HD' : 'Auto HD',
+          quality: isLive ? 'Live HD' : 'Auto HD',
+          languages: [],
+          isHls,
+          isRelayFallback: false,
+        },
+      ];
       candidatesRef.current = directCandidates;
       setCandidates(directCandidates);
+      if (isAndroidNative()) {
+        clearGlobalTimeout();
+        void launchNativeAndroidPlayer(directCandidates);
+        return;
+      }
       attachCandidateAt(0);
       return;
     }
@@ -1385,6 +1301,11 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
       candidatesRef.current = resolvedList;
       setCandidates(resolvedList);
       setResolving(false);
+      if (isAndroidNative()) {
+        clearGlobalTimeout();
+        void launchNativeAndroidPlayer(resolvedList);
+        return;
+      }
       attachCandidateAt(0);
     } catch (err) {
       if (unmountedRef.current || playbackEpochRef.current !== epoch) return;
@@ -1408,6 +1329,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
     isLive,
     item,
     startGlobalTimeout,
+    launchNativeAndroidPlayer,
   ]);
 
   useEffect(() => {

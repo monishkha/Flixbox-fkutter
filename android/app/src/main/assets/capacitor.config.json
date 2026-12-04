@@ -1,0 +1,22 @@
+{
+	"appId": "com.flixbox.app",
+	"appName": "FlixBox",
+	"webDir": "dist",
+	"backgroundColor": "#07060F",
+	"server": {
+		"androidScheme": "http",
+		"cleartext": true,
+		"allowNavigation": [
+			"*"
+		]
+	},
+	"android": {
+		"allowMixedContent": true,
+		"backgroundColor": "#07060F"
+	},
+	"plugins": {
+		"CapacitorHttp": {
+			"enabled": true
+		}
+	}
+}

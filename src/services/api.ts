@@ -6,8 +6,16 @@ import {
   parseCatalogItem,
   SeriesEpisode,
 } from '../types/catalog';
+import { isCapacitorNative } from './nativePlayer';
 
-const API_BASE = (import.meta.env.VITE_API_BASE_URL || '/api').replace(/\/+$/, '');
+const UPSTREAM_DIRECT_API = 'http://80.96.108.239:3000/api';
+const CONFIGURED_API_BASE = (import.meta.env.VITE_API_BASE_URL || '').replace(/\/+$/, '');
+const API_BASE =
+  CONFIGURED_API_BASE.startsWith('http://') || CONFIGURED_API_BASE.startsWith('https://')
+    ? CONFIGURED_API_BASE
+    : isCapacitorNative()
+      ? UPSTREAM_DIRECT_API
+      : (CONFIGURED_API_BASE || '/api');
 let worldRegionMode = false;
 
 const GLOBAL_BRANDS = new Set([
@@ -724,20 +732,6 @@ export interface PlaybackCandidate {
   subtitles?: Array<{ url: string; lang: string }>;
 }
 
-function encodeB64UrlUtf8(obj: Record<string, string>): string {
-  try {
-    const json = JSON.stringify(obj);
-    const bytes = new TextEncoder().encode(json);
-    let bin = '';
-    for (let i = 0; i < bytes.length; i++) {
-      bin += String.fromCharCode(bytes[i]);
-    }
-    return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-  } catch {
-    return '';
-  }
-}
-
 export interface StreamAudioTrackInfo {
   index: number;
   lang: string;
@@ -761,8 +755,8 @@ export interface StreamMediaInfo {
 
 export function buildStreamProxyUrl(
   rawUrl: string,
-  headers?: Record<string, unknown>,
-  opts?: {
+  _headers?: Record<string, unknown>,
+  _opts?: {
     compat?: boolean;
     audioFix?: boolean;
     startSec?: number;
@@ -770,67 +764,17 @@ export function buildStreamProxyUrl(
     vtranscode?: boolean;
   },
 ): string {
-  const qs = new URLSearchParams({ url: rawUrl });
-  if (headers && typeof headers === 'object') {
-    const clean: Record<string, string> = {};
-    for (const [k, v] of Object.entries(headers)) {
-      if (typeof v === 'string' && v.trim()) {
-        clean[k] = v.trim();
-      }
-    }
-    if (Object.keys(clean).length > 0) {
-      const encoded = encodeB64UrlUtf8(clean);
-      if (encoded) qs.set('h', encoded);
-    }
-  }
-  if (opts?.compat || opts?.audioFix) {
-    qs.set('compat', '1');
-    if (opts.startSec && opts.startSec > 1) {
-      qs.set('start', String(Math.floor(opts.startSec)));
-    }
-    if (typeof opts.audioIdx === 'number' && opts.audioIdx >= 0) {
-      qs.set('audioIdx', String(Math.floor(opts.audioIdx)));
-    }
-    if (opts.vtranscode) {
-      qs.set('vtranscode', '1');
-    }
-  }
-  return `${API_BASE}/stream-proxy?${qs.toString()}`;
+  // Always play the backend's direct HTTP/HTTPS URL immediately — zero proxy!
+  return rawUrl;
 }
 
 export async function fetchStreamInfo(
-  rawUrl: string,
-  headers?: Record<string, unknown>,
-  signal?: AbortSignal,
+  _rawUrl: string,
+  _headers?: Record<string, unknown>,
+  _signal?: AbortSignal,
 ): Promise<StreamMediaInfo | null> {
-  const qs = new URLSearchParams({ url: rawUrl });
-  if (headers && typeof headers === 'object') {
-    const clean: Record<string, string> = {};
-    for (const [k, v] of Object.entries(headers)) {
-      if (typeof v === 'string' && v.trim()) {
-        clean[k] = v.trim();
-      }
-    }
-    if (Object.keys(clean).length > 0) {
-      const encoded = encodeB64UrlUtf8(clean);
-      if (encoded) qs.set('h', encoded);
-    }
-  }
-  try {
-    const timeoutSignal = AbortSignal.timeout(8500);
-    const combinedSignal = signal
-      ? AbortSignal.any([signal, timeoutSignal])
-      : timeoutSignal;
-    const res = await fetch(`${API_BASE}/stream-info?${qs.toString()}`, {
-      headers: { Accept: 'application/json' },
-      signal: combinedSignal,
-    });
-    if (!res.ok) return null;
-    const json = (await res.json()) as StreamMediaInfo;
-    return json?.ok ? json : null;
-  } catch {
-    return null;
-  }
+  // Direct playback with zero server ffprobe delay
+  return null;
 }
 
 interface RawPlaybackSource {
@@ -845,6 +789,7 @@ interface RawPlaybackSource {
   contentType?: unknown;
   description?: unknown;
   headers?: unknown;
+  behaviorHints?: unknown;
   status?: unknown;
   verified?: unknown;
   _alive?: unknown;
@@ -852,6 +797,31 @@ interface RawPlaybackSource {
   _resolvedFilename?: unknown;
   _latencyMs?: unknown;
   _detectedFormat?: unknown;
+}
+
+function extractHeadersFromSource(
+  src: RawPlaybackSource,
+): Record<string, unknown> | undefined {
+  const merged: Record<string, string> = {};
+  const ingest = (obj: unknown) => {
+    if (!obj || typeof obj !== 'object') return;
+    for (const [k, v] of Object.entries(obj as Record<string, unknown>)) {
+      if (typeof v === 'string' && v.trim()) {
+        merged[k.trim()] = v.trim();
+      }
+    }
+  };
+  const bh =
+    src.behaviorHints && typeof src.behaviorHints === 'object'
+      ? (src.behaviorHints as Record<string, unknown>)
+      : undefined;
+  const proxyHdrs =
+    bh?.proxyHeaders && typeof bh.proxyHeaders === 'object'
+      ? (bh.proxyHeaders as Record<string, unknown>)
+      : undefined;
+  ingest(proxyHdrs?.request);
+  ingest(src.headers);
+  return Object.keys(merged).length > 0 ? merged : undefined;
 }
 
 interface MediaMatchCriteria {
@@ -1290,10 +1260,7 @@ function buildCandidatesFromSources(
 
     const ct = String(s.contentType ?? '');
     const hls = String(s._detectedFormat ?? '').toLowerCase() === 'hls' || isHlsStream(rawUrl, ct);
-    const hdrObj =
-      s.headers && typeof s.headers === 'object'
-        ? (s.headers as Record<string, unknown>)
-        : undefined;
+    const hdrObj = extractHeadersFromSource(s);
     const quality = extractCleanQuality(s);
     const label = formatQualityWithLanguages(quality, langs);
 
@@ -1302,12 +1269,11 @@ function buildCandidatesFromSources(
     if (countForLabel >= 2 || out.length >= 6) continue;
     labelCounts.set(label, countForLabel + 1);
 
-    // Always route through same-origin /api/stream-proxy so CORS, Referer headers, Content-Disposition: attachment, and Range requests work reliably in all browsers
-    const proxyUrl = buildStreamProxyUrl(rawUrl, hdrObj);
+    // Play the exact direct HTTP/HTTPS URL returned by the backend — zero proxying
     const subtitles = extractSubtitlesFromSource(s.subtitles ?? topLevelSubs, hdrObj);
 
     out.push({
-      url: proxyUrl,
+      url: rawUrl,
       directUrl: rawUrl,
       label,
       quality,
@@ -1554,7 +1520,7 @@ export async function resolvePlaybackCandidates(
       if (!matchesRequestedMedia(res)) {
         throw new Error('Playback stream mismatch or unavailable');
       }
-      if (res.ok === true && typeof res.url === 'string' && res.url) {
+      if (typeof res.url === 'string' && /^https?:\/\//i.test(res.url.trim())) {
         const ranked = buildCandidatesFromSources(
           [
             {
@@ -1565,6 +1531,7 @@ export async function resolvePlaybackCandidates(
               description: res.description,
               title: res.title,
               headers: res.headers,
+              behaviorHints: res.behaviorHints,
               contentType: res.contentType,
               subtitles: res.subtitles,
               _alive: res._alive,
@@ -1639,10 +1606,8 @@ export async function resolvePlaybackCandidates(
         if (ranked.length > 0) return ranked;
       }
       if (
-        result.ok === true &&
-        result.status === 'ready' &&
         typeof result.url === 'string' &&
-        result.url
+        /^https?:\/\//i.test(result.url.trim())
       ) {
         const ranked = buildCandidatesFromSources(
           [
@@ -1654,6 +1619,7 @@ export async function resolvePlaybackCandidates(
               description: result.description,
               title: result.title,
               headers: result.headers,
+              behaviorHints: result.behaviorHints,
               contentType: result.contentType,
               subtitles: result.subtitles,
               _alive: result._alive,

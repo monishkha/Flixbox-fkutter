@@ -1,5 +1,4 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { Columns2, Eye, RotateCw, Sparkles } from 'lucide-react';
 import { ExploreAllModal } from './components/ExploreAllModal';
 import { LiveTvView } from './components/LiveTvView';
 import { MovieDetailModal } from './components/MovieDetailModal';
@@ -39,12 +38,8 @@ interface PlayerSession {
   isLive?: boolean;
 }
 
-type ShimmerViewMode = 'live' | 'shimmer' | 'compare';
-
 export default function App() {
   const [platform, setPlatform] = useState<OttPlatform>(OTT_PLATFORMS[0]);
-  const [viewMode, setViewMode] = useState<ShimmerViewMode>('live');
-  const [reloadTrigger, setReloadTrigger] = useState(0);
 
   const [splashState, setSplashState] = useState<{
     platform: OttPlatform;
@@ -122,13 +117,13 @@ export default function App() {
       setDetailState(null);
       setExploreState({ open: false, title: '', items: [] });
       setSearchState({ open: false, catalog: [] });
-      if (viewMode === 'live' && next.id !== 'live_tv') {
+      if (next.id !== 'live_tv') {
         setSplashState({ platform: next, isAppLaunch: false });
       } else {
         setSplashState(null);
       }
     },
-    [platform.id, viewMode],
+    [platform.id],
   );
 
   const handleToggleSaved = useCallback((item: CatalogItem) => {
@@ -209,7 +204,7 @@ export default function App() {
   const isItemSaved = (item: CatalogItem) =>
     savedIds.has(getTmdbId(item)) || savedIds.has(item.id);
 
-  const renderPlatformView = (forceShimmer: boolean) => {
+  const renderPlatformView = () => {
     if (platform.id === 'desiflix') {
       return (
         <NexaMovixHome
@@ -234,9 +229,9 @@ export default function App() {
           onExploreAll={(title, items) =>
             setExploreState({ open: true, title, items })
           }
-          forceShimmer={forceShimmer}
+          forceShimmer={false}
           suppressShimmer={Boolean(splashState)}
-          reloadTrigger={reloadTrigger}
+          reloadTrigger={0}
         />
       );
     }
@@ -255,8 +250,8 @@ export default function App() {
               isLive: true,
             })
           }
-          forceShimmer={forceShimmer}
-          reloadTrigger={reloadTrigger}
+          forceShimmer={false}
+          reloadTrigger={0}
         />
       );
     }
@@ -285,9 +280,9 @@ export default function App() {
         onExploreAll={(title, items) =>
           setExploreState({ open: true, title, items })
         }
-        forceShimmer={forceShimmer}
+        forceShimmer={false}
         suppressShimmer={Boolean(splashState)}
-        reloadTrigger={reloadTrigger}
+        reloadTrigger={0}
       />
     );
   };
@@ -306,107 +301,7 @@ export default function App() {
           <OttRail selected={platform} onSelected={handleSelectPlatform} />
         </div>
 
-        {viewMode === 'compare' ? (
-          <div className="flex-1 grid grid-cols-1 xl:grid-cols-2 min-h-0 divide-y xl:divide-y-0 xl:divide-x divide-white/15">
-            <div className="flex flex-col min-w-0 min-h-0 relative">
-              <div className="px-4 py-1.5 bg-[#0C0E18] border-b border-white/10 flex items-center justify-between text-[11px] font-bold text-white/75 shrink-0">
-                <span>{platform.name} — Live UI</span>
-                <span style={{ color: platform.color }}>Populated</span>
-              </div>
-              <div className="flex-1 flex flex-col min-h-0">
-                {renderPlatformView(false)}
-              </div>
-            </div>
-            <div className="flex flex-col min-w-0 min-h-0 relative">
-              <div className="px-4 py-1.5 bg-[#0C0E18] border-b border-white/10 flex items-center justify-between text-[11px] font-bold text-white/75 shrink-0">
-                <span>{platform.name} — 1:1 Shimmer UI</span>
-                <span style={{ color: platform.color }}>Skeleton Match</span>
-              </div>
-              <div className="flex-1 flex flex-col min-h-0">
-                {renderPlatformView(true)}
-              </div>
-            </div>
-          </div>
-        ) : (
-          renderPlatformView(viewMode === 'shimmer')
-        )}
-
-        {/* Shimmer Mode Inspector Dock */}
-        <div className="fixed bottom-4 right-4 z-40 flex items-center gap-1 p-1.5 rounded-2xl bg-[#0D101B]/95 border border-white/15 shadow-2xl backdrop-blur-md">
-          <button
-            type="button"
-            onClick={() => setViewMode('live')}
-            style={{
-              backgroundColor: viewMode === 'live' ? platform.color : 'transparent',
-              color:
-                viewMode === 'live' &&
-                (platform.id === 'apple' || platform.id === 'prime')
-                  ? '#05070B'
-                  : viewMode === 'live'
-                    ? '#FFFFFF'
-                    : '#9CA3AF',
-            }}
-            className="px-3 py-1.5 rounded-xl text-xs font-bold flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap"
-          >
-            <Eye size={14} />
-            <span>Live UI</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setViewMode('shimmer')}
-            style={{
-              backgroundColor:
-                viewMode === 'shimmer' ? platform.color : 'transparent',
-              color:
-                viewMode === 'shimmer' &&
-                (platform.id === 'apple' || platform.id === 'prime')
-                  ? '#05070B'
-                  : viewMode === 'shimmer'
-                    ? '#FFFFFF'
-                    : '#9CA3AF',
-            }}
-            className="px-3 py-1.5 rounded-xl text-xs font-bold flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap"
-          >
-            <Sparkles size={14} />
-            <span>Shimmer</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setViewMode('compare')}
-            style={{
-              backgroundColor:
-                viewMode === 'compare' ? platform.color : 'transparent',
-              color:
-                viewMode === 'compare' &&
-                (platform.id === 'apple' || platform.id === 'prime')
-                  ? '#05070B'
-                  : viewMode === 'compare'
-                    ? '#FFFFFF'
-                    : '#9CA3AF',
-            }}
-            className="hidden sm:flex px-3 py-1.5 rounded-xl text-xs font-bold items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap"
-          >
-            <Columns2 size={14} />
-            <span>1:1 Compare</span>
-          </button>
-
-          <span className="h-4 w-px bg-white/15 mx-0.5" />
-
-          <button
-            type="button"
-            onClick={() => {
-              setViewMode('live');
-              setReloadTrigger((n) => n + 1);
-            }}
-            className="px-2.5 py-1.5 rounded-xl text-xs font-bold text-white/80 hover:text-white hover:bg-white/10 flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
-            title="Replay natural loading shimmer"
-          >
-            <RotateCw size={13} />
-            <span className="hidden sm:inline">Replay</span>
-          </button>
-        </div>
+        {renderPlatformView()}
       </div>
 
       {/* Modals */}
@@ -414,7 +309,7 @@ export default function App() {
         open={searchState.open}
         platform={platform}
         localCatalog={searchState.catalog}
-        forceShimmer={viewMode === 'shimmer'}
+        forceShimmer={false}
         onClose={() => setSearchState({ open: false, catalog: [] })}
         onSelectItem={(item) => openDetail(item)}
       />
@@ -425,7 +320,7 @@ export default function App() {
         items={exploreState.items}
         platformId={platform.id}
         accentColor={platform.color}
-        forceShimmer={viewMode === 'shimmer'}
+        forceShimmer={false}
         onClose={() => setExploreState({ open: false, title: '', items: [] })}
         onSelectItem={(item) => openDetail(item)}
       />
@@ -437,7 +332,7 @@ export default function App() {
           platform={platform}
           isSaved={isItemSaved(detailState.item)}
           resumeEntry={detailState.resume}
-          forceShimmer={viewMode === 'shimmer'}
+          forceShimmer={false}
           onToggleSaved={handleToggleSaved}
           onClose={closeDetailUi}
           onSelectRelated={(rel) => openDetail(rel)}

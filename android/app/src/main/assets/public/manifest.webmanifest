@@ -1,0 +1,17 @@
+{
+  "name": "FlixBox",
+  "short_name": "FlixBox",
+  "description": "Multi-OTT streaming across movies, series, and live TV.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#000000",
+  "theme_color": "#07060F",
+  "icons": [
+    {
+      "src": "/flixbox-icon.webp",
+      "sizes": "512x512",
+      "type": "image/webp",
+      "purpose": "any maskable"
+    }
+  ]
+}
